@@ -1,0 +1,15 @@
+integrator         = md
+nsteps             = 10000
+dt                 = 0.002
+cutoff-scheme      = Verlet
+coulombtype        = PME
+rcoulomb           = 1.0
+rvdw               = 1.0
+tcoupl             = v-rescale
+tc-grps            = System
+tau-t              = 0.1
+ref-t              = 300
+constraints        = h-bonds
+gen-vel            = yes
+gen-temp           = 300
+nstxout-compressed = 1000
