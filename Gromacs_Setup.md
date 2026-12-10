@@ -109,20 +109,32 @@ EOF
 文件内容逐行含义（`.top` 的注释符是 `;`，`#` 留给 `#include` 这类预处理指令）：
 
 ```
-#include "oplsaa.ff/forcefield.itp"   ; 力场参数表：原子类型、LJ 参数、键长键角、组合规则
-#include "oplsaa.ff/spc.itp"          ; SPC 水分子定义：3 个原子、各自电荷、用 SETTLE 约束成刚体
+#include "oplsaa.ff/forcefield.itp"   ; 引入 OPLS-AA 力场参数表：原子类型、LJ 参数、键长键角、组合规则
+#include "oplsaa.ff/spc.itp"          ; 引入 SPC 水模型，规定一个水分子有哪些原子、各自带多少电荷，以及分子几何怎么约束。
 
 [ system ]
-water box                             ; 体系名，随便写，只出现在日志和输出文件头部
+water box                             ; 体系名，盒子尺寸由下一步 gmx solvate 的 -box 5 5 5 指定
 
 [ molecules ]                         ; 分子种类与数量；此处留空，由 gmx solvate 回填为 "SOL  4055"
 ```
 
-填一个 5 nm 立方盒子：
+填一个 5 × 5 × 5 nm³ 的纯水盒：
 
 ```bash
 gmx solvate -cs spc216.gro -box 5 5 5 -o water.gro -p topol.top    # 得到 4055 个水分子 / 12165 原子
 ```
+
+命令逐项含义：
+
+```
+gmx solvate           # 子命令：往盒子里填溶剂，这里是填纯水
+  -cs spc216.gro      # 溶剂坐标模板，自带的 216 个水分子小盒；坐标来自它，参数来自上面 include 的 spc.itp
+  -box 5 5 5          # 目标盒子边长，x / y / z 三个方向，单位 nm
+  -o water.gro        # 输出坐标：每个原子的位置 + 盒子尺寸
+  -p topol.top        # 更新拓扑：把实际填入的水分子数写进上面留空的 [ molecules ]
+```
+
+`gmx solvate` 是按几何位置把小水盒复制、拼接起来的，填完盒子先做一步能量最小化：把 `water.gro` 里的初始坐标稍微调整一下，刚性的 SPC 水靠平移和转动来错开彼此。
 
 能量最小化（EM = Energy Minimization）参数 `em.mdp`：
 
@@ -193,6 +205,10 @@ gmx mdrun -deffnm em -ntmpi 1 -ntomp 8 -nb cpu
 > EM 过程中出现 `can not be settled` 是正常的，步长迈大了会自动缩步重试。
 
 正式 MD 的参数文件 `md.mdp`：这段模拟跑 **20 ps**（10000 步 × 2 fs），温度锁在 300 K、盒子体积不变 —— 这种固定住粒子数 N、体积 V、温度 T 的跑法叫 **NVT 系综**。
+
+关于时间单位。
+- ps 皮秒，1 ps = 10⁻¹² s。
+- fs 飞秒，1 fs = 10⁻¹⁵ s。
 
 ```bash
 cat > md.mdp << 'EOF'
