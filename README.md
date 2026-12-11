@@ -16,6 +16,7 @@
 | 文档                                               | 说明                                                                                                   |
 | :------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
 | [Gromacs_Setup.md](./Gromacs_Setup.md)             | 在 236server 上部署 GROMACS：前置检查、conda 变体选择、建环境、`gmx -version` 逐字段验收、GPU 实跑验证 |
+| [Gromacs_Functions.md](./Gromacs_Functions.md)     | 按流水线阶段记录命令：pdb2gmx → editconf → solvate → genion → EM → NVT → NPT → 成品 MD → 分析          |
 | [Gromacs_Format.md](./Gromacs_Format.md)           | 各类文件的格式参考：`.top` 的三层结构、各段的列与函数类型、参数查找链                                  |
 | [input_data/](./input_data/)                       | 各功能测试用输入文件                                                                                   |
 
