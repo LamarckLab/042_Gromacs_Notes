@@ -48,7 +48,7 @@ wget https://files.rcsb.org/download/1AKI.pdb
 grep -v HOH 1AKI.pdb > /data/lmk/gromacs_outputs/1AKI_clean.pdb
 ```
 
-`pdb2gmx` 是从"一张结构图"到"一个能算物理的体系"的那道桥，它做四件事：补上所有氢原子、给每个原子分配力场原子类型、按残基模板建出全部键与键角二面角、生成位置约束文件。
+`pdb2gmx` 是从"一张结构图"到"一个能算物理的体系"的那道桥，它做四件事：补上所有氢原子、给每个原子分配力场原子类型、建出全部键与键角二面角、生成位置约束文件。
 ```bash
 cd /data/lmk/gromacs_outputs
 gmx pdb2gmx -f 1AKI_clean.pdb -o 1AKI_processed.gro -water spce
@@ -231,4 +231,237 @@ CL               8
 
 至此体系搭建完毕：蛋白 + 水 + 反离子，净电荷为零。
 
-##### [GROMACS 官方文档](https://manual.gromacs.org/current/) &nbsp;|&nbsp; [gmx pdb2gmx](https://manual.gromacs.org/current/onlinehelp/gmx-pdb2gmx.html) &nbsp;|&nbsp; [gmx editconf](https://manual.gromacs.org/current/onlinehelp/gmx-editconf.html) &nbsp;|&nbsp; [gmx solvate](https://manual.gromacs.org/current/onlinehelp/gmx-solvate.html) &nbsp;|&nbsp; [gmx genion](https://manual.gromacs.org/current/onlinehelp/gmx-genion.html)
+---
+
+## 二、能量最小化与平衡
+
+这部分的目的是把体系交到成品 MD 手上时各项都已就位：能量上没有坏接触（EM）、温度到 300 K（NVT）、密度物理正确（NPT）。**蛋白全程被位置约束钉住**，直到第 08 步才松开。
+
+> **05  EM —— 能量最小化**
+
+**输入**：`1AKI_solv_ions.gro`
+**输出**：`em.gro`
+
+`em.mdp` 在上一步已经建好，两处共用。坏接触有三个来源：`solvate` 按猜的半径挖洞、`genion` 直接替换水的位置、以及 `pdb2gmx` 按几何规则摆的 959 个氢。第三个遍布整个蛋白，是这一步的主要对象。
+
+此时 `.mdp` 里没有 `define = -DPOSRES`，蛋白是自由的 —— EM 阶段就该如此，要让整个体系落到一个合理的局部极小。
+
+```bash
+gmx grompp -f em.mdp -c 1AKI_solv_ions.gro -p topol.top -o em.tpr
+gmx mdrun -v -deffnm em -ntmpi 1 -ntomp 8 -nb gpu
+```
+
+`-v` 逐步打印 Fmax，否则屏幕上几分钟没有任何输出。
+
+**验收**
+
+| 读数               | 本次实测                                | 判据                                      |
+| :----------------- | :-------------------------------------- | :---------------------------------------- |
+| 收敛               | `converged to Fmax < 1000 in 855 steps` | 必须是 converged，不能是 did not converge |
+| `Potential Energy` | **−5.8698e+05** kJ/mol                  | 大负数                                    |
+| `Maximum force`    | 944                                     | < `emtol`                                 |
+| `Norm of force`    | 21.2                                    | 比 Fmax 小两个数量级，说明只剩个别原子紧  |
+
+写出的 `em.gro` 是全程**能量最低的那一份**（日志里的 `writing lowest energy coordinates`），不是最后一步的坐标。
+
+<br>
+
+> **06  NVT —— 恒温平衡**
+
+**输入**：`em.gro`
+**输出**：`nvt.gro`、`nvt.cpt`
+
+EM 之后温度是 0 K，所有原子静止。这一步生成初速度并升到 300 K，盒子体积固定。
+
+```bash
+cat > nvt.mdp << 'EOF'
+define                  = -DPOSRES      ; 启用 posre.itp，钉住蛋白重原子
+
+integrator              = md
+nsteps                  = 50000         ; 50000 × 2 fs = 100 ps
+dt                      = 0.002
+
+cutoff-scheme           = Verlet
+coulombtype             = PME
+rcoulomb                = 1.0
+rvdw                    = 1.0
+DispCorr                = EnerPres      ; 补偿 rvdw 截断之外丢掉的色散吸引
+
+constraints             = h-bonds
+continuation            = no            ; EM 之后第一段动力学，起始坐标要先施加约束
+
+tcoupl                  = V-rescale
+tc-grps                 = Protein Non-Protein
+tau-t                   = 0.1     0.1
+ref-t                   = 300     300
+
+pcoupl                  = no            ; NVT：不控压，体积固定
+
+gen-vel                 = yes
+gen-temp                = 300
+gen-seed                = -1
+
+nstxout-compressed      = 500
+nstenergy               = 500
+nstlog                  = 500
+EOF
+
+gmx grompp -f nvt.mdp -c em.gro -r em.gro -p topol.top -o nvt.tpr
+gmx mdrun -deffnm nvt -ntmpi 1 -ntomp 8 -nb gpu
+```
+
+`-r em.gro` 是 `define = -DPOSRES` 带来的，指定位置约束"钉到哪里"的参考坐标，不给会报错。
+
+**为什么要钉住蛋白**：EM 之后水的排布仍是 `solvate` 按几何堆出来的，表面氢键网络没形成。接下来 100 ps 里水会剧烈重排，这个冲击足以把刚最小化好的结构推乱。先固定蛋白，让水自己安顿好。`posre.itp` 只收录重原子，补的氢是自由的。
+
+**为什么控温要分两组**：GROMACS 建议把蛋白质分为一组，把水和离子放在另一组。分组的用处是让恒温器分别根据两组的动能调节温度，避免在某些情况下出现全体系平均温度达标，水偏热、蛋白质偏冷的现象。
+
+**验收**
+
+```bash
+echo -e "Temperature\nT-Protein\nT-non-Protein\n" | gmx energy -f nvt.edr -b 20 -o temp.xvg
+```
+
+| 项              | 公式 `T√(2/N_df)` | 本次实测（20–100 ps） |
+| :-------------- | :---------------- | :-------------------- |
+| `Temperature`   | 1.62 K            | 299.949，RMSD 1.82    |
+| `T-Protein`     | 6.05 K            | 299.452，RMSD 5.92    |
+| `T-non-Protein` | 1.68 K            | 299.987,  RMSD 1.71   |
+
+三个平均值都应落在 300 K 附近。**`T-Protein` 与 `T-non-Protein` 之差只有 0.4 K，在噪声量级内** —— 真出了 hot solvent/cold solute 的话这个差会是 10–20 K。
+
+> **`-b 20` 不是可选的。** 不掐掉前 20 ps 的话三项 RMSD 分别是 3.09 / 6.87 / 2.98，普遍虚高一倍，漂移也翻倍。**统计之前必须扔掉平衡段**，判断方法就是用不同 `-b` 值算两遍看统计量稳不稳定。这条对后面所有分析都成立。
+
+<br>
+
+> **07  NPT —— 恒压平衡**
+
+**输入**：`nvt.gro` + `nvt.cpt`
+**输出**：`npt.gro`、`npt.cpt`
+
+NVT 之后盒子体积还是 `editconf` 画的那个数，密度是 `solvate` 按几何堆出来的。这一步开启压力耦合，让盒子缩放到 1 bar 对应的体积。
+
+```bash
+cat > npt.mdp << 'EOF'
+define                  = -DPOSRES      ; 保持：蛋白仍然钉住
+
+integrator              = md
+nsteps                  = 50000         ; 100 ps
+dt                      = 0.002
+
+cutoff-scheme           = Verlet
+coulombtype             = PME
+rcoulomb                = 1.0
+rvdw                    = 1.0
+DispCorr                = EnerPres
+
+constraints             = h-bonds
+continuation            = yes           ; 接着 NVT 跑，起始坐标已满足约束
+
+tcoupl                  = V-rescale
+tc-grps                 = Protein Non-Protein
+tau-t                   = 0.1     0.1
+ref-t                   = 300     300
+
+pcoupl                  = C-rescale     ; 开启压力耦合
+pcoupltype              = isotropic     ; 各向同性，盒子三方向等比缩放
+tau-p                   = 2.0           ; 压力耦合时间常数 (ps)，比 tau-t 大一个数量级
+ref-p                   = 1.0           ; 目标压强 (bar)
+compressibility         = 4.5e-5        ; 水的等温压缩率 (bar⁻¹)
+refcoord-scaling        = com           ; 盒子缩放时，位置约束的参考坐标跟着缩放
+
+gen-vel                 = no            ; 速度从 NVT 继承
+
+nstxout-compressed      = 500
+nstenergy               = 500
+nstlog                  = 500
+EOF
+
+gmx grompp -f npt.mdp -c nvt.gro -r nvt.gro -t nvt.cpt -p topol.top -o npt.tpr
+gmx mdrun -deffnm npt -ntmpi 1 -ntomp 8 -nb gpu
+```
+
+`-t nvt.cpt` 是新的。checkpoint 里存着速度和恒温器的内部状态，这样 NPT 才是真正"接着"NVT 跑；`-c` 只给坐标。
+
+**压浴选 `C-rescale` 而不是 `Parrinello-Rahman`**，是因为我们正是从一个压强未受控的 NVT 状态过来的。对比 C-rescale，手册中提到："including a stochastic term to **enforce correct volume fluctuations** ... It can be used for **both equilibration and production**."
+
+`refcoord-scaling = com` 在位置约束和压力耦合同时存在时必须设：盒子缩放时所有坐标都变，参考坐标不跟着缩放的话弹簧会把原子往已经不对的位置拽。
+
+**验收**
+
+```bash
+echo -e "Density\nPressure\nVolume\n" | gmx energy -f npt.edr -b 20 -o npt_check.xvg
+```
+
+| 项         | 本次实测（20–100 ps）        | 判据                                |
+| :--------- | :--------------------------- | :---------------------------------- |
+| `Density`  | **1018.75** kg/m³，漂移 1.48 | 关键是漂移要小                      |
+| `Volume`   | 336.115 nm³（原 344.484）    | 缩了 2.4%，压浴确实在工作           |
+| `Pressure` | −25.0 ± 6 bar，RMSD 150.67   | 只要没系统性偏出几百 bar 即可，见下 |
+
+---
+
+## 三、成品 MD
+
+> **08  成品 MD**
+
+**输入**：`npt.gro` + `npt.cpt`
+**输出**：`md.xtc`（轨迹）、`md.edr`（能量）、`md.gro`（末帧构型）
+
+只有一个关键改动，但它是整个流程的转折点：**删掉 `define = -DPOSRES`，松开蛋白**。前三步一直把它钉着是为了溶剂就位；现在溶剂环境已经物理正确，蛋白才被允许自由运动。**从这里开始产生的轨迹才是能拿去分析的数据。**
+
+```bash
+cat > md.mdp << 'EOF'
+integrator              = md            ; 无 define 行：蛋白自由
+nsteps                  = 500000        ; 500000 × 2 fs = 1 ns
+dt                      = 0.002
+
+cutoff-scheme           = Verlet
+coulombtype             = PME
+rcoulomb                = 1.0
+rvdw                    = 1.0
+DispCorr                = EnerPres
+
+constraints             = h-bonds
+continuation            = yes
+
+tcoupl                  = V-rescale
+tc-grps                 = Protein Non-Protein
+tau-t                   = 0.1     0.1
+ref-t                   = 300     300
+
+pcoupl                  = C-rescale
+pcoupltype              = isotropic
+tau-p                   = 2.0
+ref-p                   = 1.0
+compressibility         = 4.5e-5
+                                        ; 无 refcoord-scaling：没有位置约束了
+
+gen-vel                 = no
+
+nstxout-compressed      = 1000          ; 每 2 ps 存一帧，1 ns 共 500 帧
+nstenergy               = 1000
+nstlog                  = 1000
+EOF
+
+gmx grompp -f md.mdp -c npt.gro -t npt.cpt -p topol.top -o md.tpr
+gmx mdrun -deffnm md -ntmpi 1 -ntomp 8 -nb gpu
+```
+
+`-r` 没了，因为不再有位置约束。
+
+`nstxout-compressed` 直接决定轨迹体积，是长轨迹最需要权衡的参数：本例 1 ns 存 500 帧产生 86 MB；真实的 100 ns 抗体复合物按同样密度会是几十 GB。
+
+**本例 1 ns 只用于把流程走通并供分析命令练手。真做研究至少是 100 ns × 3 条独立重复** —— 单条轨迹只是一个样本，结论需要重复实验支撑。
+
+**性能参考**（33876 原子，单张 3080Ti，`-ntmpi 1 -ntomp 8 -nb gpu`）
+
+| 阶段    | ns/day | 说明                   |
+| :------ | :----- | :--------------------- |
+| NVT     | 697    | 有位置约束             |
+| NPT     | 584    | 再加压力耦合的位力计算 |
+| 成品 MD | 694    | 位置约束已移除         |
+
+按原子数线性外推，十万原子量级的抗体-抗原复合物约 **230 ns/day**，一条 100 ns 轨迹 10–12 小时。
+
+##### [GROMACS 官方文档](https://manual.gromacs.org/current/) &nbsp;|&nbsp; [gmx grompp](https://manual.gromacs.org/current/onlinehelp/gmx-grompp.html) &nbsp;|&nbsp; [gmx mdrun](https://manual.gromacs.org/current/onlinehelp/gmx-mdrun.html) &nbsp;|&nbsp; [mdp options](https://manual.gromacs.org/current/user-guide/mdp-options.html) &nbsp;|&nbsp; [恒温器与压浴](https://manual.gromacs.org/current/user-guide/terminology.html)
