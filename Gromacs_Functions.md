@@ -397,7 +397,7 @@ echo -e "Density\nPressure\nVolume\n" | gmx energy -f npt.edr -b 20 -o npt_check
 | :--------- | :--------------------------- | :---------------------------------- |
 | `Density`  | **1018.75** kg/m³，漂移 1.48 | 关键是漂移要小                      |
 | `Volume`   | 336.115 nm³（原 344.484）    | 缩了 2.4%，压浴确实在工作           |
-| `Pressure` | −25.0 ± 6 bar，RMSD 150.67   | 只要没系统性偏出几百 bar 即可，见下 |
+| `Pressure` | −25.0 ± 6 bar，RMSD 150.67   | 只要没系统性偏出几百 bar 即可（压强在 MD 里难收敛） |
 
 ---
 
@@ -464,4 +464,96 @@ gmx mdrun -deffnm md -ntmpi 1 -ntomp 8 -nb gpu
 
 按 3090 的数字外推，十万原子量级的抗体-抗原复合物约 **250 ns/day**，一条 100 ns 轨迹 10 小时。
 
-##### [GROMACS 官方文档](https://manual.gromacs.org/current/) &nbsp;|&nbsp; [gmx grompp](https://manual.gromacs.org/current/onlinehelp/gmx-grompp.html) &nbsp;|&nbsp; [gmx mdrun](https://manual.gromacs.org/current/onlinehelp/gmx-mdrun.html) &nbsp;|&nbsp; [mdp options](https://manual.gromacs.org/current/user-guide/mdp-options.html) &nbsp;|&nbsp; [恒温器与压浴](https://manual.gromacs.org/current/user-guide/terminology.html)
+---
+
+## 四、分析
+
+分析命令大多是交互式的，需要选 index group。顺序上：先做 PBC 修正，再核验盒子是否够大，最后才算结构量。
+
+> **09  trjconv —— PBC 修正**
+>
+> Periodic Boundary Conditions（周期性边界条件）
+
+**输入**：`md.xtc` + `md.tpr`
+**输出**：`md_noPBC.xtc`
+
+模拟时分子会扩散，原子越过盒子边界时 PBC 把它从对面绕回来，于是轨迹里出现两种畸变：**分子被切开**（蛋白一半在盒子左边、一半在右边），以及**坐标跳变**（某原子上一帧 x=0.1，下一帧 x=6.9）。
+
+`-pbc mol` 按质心把每个分子整体放回盒子（分子因此保持完整），`-center` 则逐帧将蛋白质的几何中心移动至模拟盒子的中心
+
+```bash
+gmx trjconv -s md.tpr -f md.xtc -o md_noPBC.xtc -pbc mol -center
+```
+
+会问两次，是两个不同的问题：
+
+1. `Select group for centering` → **`Protein`**，用哪个组定中心
+2. `Select group for output` → **`System`**，输出哪些原子
+
+<br>
+
+> **10  gmx mindist —— 核验盒子是否够大**
+
+**输入**：`md.tpr` + **`md.xtc`**（原始轨迹，不是修正后的）
+**输出**：`mindist.xvg`
+
+`-pi` 计算蛋白与自己最近的那个**周期性镜像**之间的距离，盒子定小了蛋白会和自己的副本相互作用，在三维空间中，中心盒子周围有 26 个平移对称形成的邻接盒子。
+
+```bash
+gmx mindist -s md.tpr -f md.xtc -pi -od mindist.xvg
+```
+
+选 `Protein`。输出五列：
+
+| 列   | 图例       | 含义                               |
+| :--- | :--------- | :--------------------------------- |
+| 1    | —          | 时间 (ps)                          |
+| 2    | `min per.` | **最小周期性镜像距离，判据看这列** |
+| 3    | `max int.` | 所选组自身的最大内部距离           |
+| 4–6  | `box1/2/3` | 三个方向的盒子边长                 |
+
+**判据**：第 2 列应始终 > **2 × rvdw**。本例 rvdw = 1.0 nm，安全线即 2.0 nm。
+
+| 读数             | 本次实测          | 判断                |
+| :--------------- | :---------------- | :------------------ |
+| 最小镜像距离     | 最小 **2.794** nm | 高出安全线 0.794 nm |
+| 低于 2×rvdw 的帧 | **0 / 501**       | 通过                |
+
+<br>
+
+> **11  gmx rms —— 骨架 RMSD**
+
+**输入**：`md.tpr` + `md_noPBC.xtc`
+**输出**：`rmsd.xvg`
+
+计算蛋白质主链相对于初始结构的 RMSD 随时间的变化，评估其构象稳定性
+
+```bash
+gmx rms -s md.tpr -f md_noPBC.xtc -o rmsd.xvg -tu ns
+```
+
+也问两次，**两次都选 `Backbone`**：
+
+1. `Select group for least squares fit` → 用哪些原子做叠合
+2. `Select group for RMSD calculation` → 对哪些原子算偏差
+
+**验收**
+
+| 读数 | 本次实测 |
+| :--- | :------- |
+| 平均 | 0.099 nm |
+| 最大 | 0.129 nm |
+| 末帧 | 0.101 nm |
+
+溶菌酶是紧实球状蛋白，骨架 RMSD 稳定在 0.10 nm（1 Å）量级属正常。**但光看平均值不够，要确认它走平了**：
+
+```
+0.0–0.1 ns   0.0754   ← 上升段
+0.1–0.2 ns   0.1021
+0.2–0.3 ns   0.1102   峰值
+0.3–1.0 ns   在 0.094 – 0.107 之间振荡
+```
+
+前 0.1–0.2 ns 是弛豫，之后平稳。
+
+##### [GROMACS 官方文档](https://manual.gromacs.org/current/) &nbsp;|&nbsp; [gmx grompp](https://manual.gromacs.org/current/onlinehelp/gmx-grompp.html) &nbsp;|&nbsp; [gmx mdrun](https://manual.gromacs.org/current/onlinehelp/gmx-mdrun.html) &nbsp;|&nbsp; [gmx trjconv](https://manual.gromacs.org/current/onlinehelp/gmx-trjconv.html) &nbsp;|&nbsp; [gmx mindist](https://manual.gromacs.org/current/onlinehelp/gmx-mindist.html) &nbsp;|&nbsp; [gmx rms](https://manual.gromacs.org/current/onlinehelp/gmx-rms.html) &nbsp;|&nbsp; [mdp options](https://manual.gromacs.org/current/user-guide/mdp-options.html)
