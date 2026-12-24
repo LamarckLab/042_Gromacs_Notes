@@ -454,14 +454,14 @@ gmx mdrun -deffnm md -ntmpi 1 -ntomp 8 -nb gpu
 
 **本例 1 ns 只用于把流程走通并供分析命令练手。真做研究至少是 100 ns × 3 条独立重复** —— 单条轨迹只是一个样本，结论需要重复实验支撑。
 
-**性能参考**（33876 原子，单张 3080Ti，`-ntmpi 1 -ntomp 8 -nb gpu`）
+**性能参考**（33876 原子，单卡，`-ntmpi 1 -ntomp 8 -nb gpu`）
 
-| 阶段    | ns/day | 说明                   |
-| :------ | :----- | :--------------------- |
-| NVT     | 697    | 有位置约束             |
-| NPT     | 584    | 再加压力耦合的位力计算 |
-| 成品 MD | 694    | 位置约束已移除         |
+| 阶段    | 3080Ti | 3090 | 说明                   |
+| :------ | :----- | :--- | :--------------------- |
+| NVT     | 697    | 787  | 有位置约束             |
+| NPT     | 584    | 672  | 再加压力耦合的位力计算 |
+| 成品 MD | 694    | 750  | 位置约束已移除         |
 
-按原子数线性外推，十万原子量级的抗体-抗原复合物约 **230 ns/day**，一条 100 ns 轨迹 10–12 小时。
+按 3090 的数字外推，十万原子量级的抗体-抗原复合物约 **250 ns/day**，一条 100 ns 轨迹 10 小时。
 
 ##### [GROMACS 官方文档](https://manual.gromacs.org/current/) &nbsp;|&nbsp; [gmx grompp](https://manual.gromacs.org/current/onlinehelp/gmx-grompp.html) &nbsp;|&nbsp; [gmx mdrun](https://manual.gromacs.org/current/onlinehelp/gmx-mdrun.html) &nbsp;|&nbsp; [mdp options](https://manual.gromacs.org/current/user-guide/mdp-options.html) &nbsp;|&nbsp; [恒温器与压浴](https://manual.gromacs.org/current/user-guide/terminology.html)
